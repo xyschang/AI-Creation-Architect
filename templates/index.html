@@ -87,11 +87,59 @@
             <p>把模糊想法整理成生成藍圖、流程方案與完整提示詞</p>
         </header>
 
+        <div class="demo-banner" id="modeBanner" role="status"></div>
+
+        <!-- 使用者自備金鑰（BYOK）設定面板 -->
+        <section class="byok-panel" aria-label="自備金鑰設定">
+            <h2>🔑 自備金鑰設定（BYOK）</h2>
+            <p class="byok-notice">
+                🔒 <b>金鑰只存在你自己的瀏覽器</b>（localStorage），<b>伺服器不儲存</b>、不寫入資料庫；
+                每次請求透過連線傳給伺服器當次使用，用完即丟。<br>
+                ⚠️ <b>清除瀏覽器資料，金鑰就消失</b>；<b>共用電腦請勿儲存</b>，用完務必按「清除金鑰」。
+                本示範站<b>沒有內建任何 API Key</b>，未填金鑰時為 Demo 預錄範例。
+            </p>
+            <div class="byok-grid">
+                <label>Anthropic API Key（對話／Vision／風格分析）
+                    <span class="byok-field">
+                        <input type="password" id="anthropicKeyInput" autocomplete="off" placeholder="sk-ant-...">
+                        <button type="button" onclick="toggleKeyVisibility('anthropicKeyInput', this)">顯示</button>
+                    </span>
+                </label>
+                <label>Replicate API Token（FLUX 生圖／圖片合成）
+                    <span class="byok-field">
+                        <input type="password" id="replicateTokenInput" autocomplete="off" placeholder="r8_...">
+                        <button type="button" onclick="toggleKeyVisibility('replicateTokenInput', this)">顯示</button>
+                    </span>
+                </label>
+            </div>
+            <div class="byok-actions">
+                <button type="button" onclick="saveByokKeys()">儲存金鑰</button>
+                <button type="button" onclick="verifyByokKeys()">測試連線</button>
+                <button type="button" onclick="clearByokKeys()">清除金鑰</button>
+                <span id="byokStatus" class="byok-status" role="status"></span>
+            </div>
+        </section>
+
+        <section class="mode-cards" aria-label="三種模式入口">
+            <article class="mode-card">
+                <h2>🧭 需求澄清</h2>
+                <p>只有模糊想法時，先釐清目標、對象與完成標準。</p>
+                <button onclick="useModeExample('clarify', '我想做一個幫小團隊整理每週報表的工具，但還不確定要做到什麼程度')">一鍵帶入範例</button>
+            </article>
+            <article class="mode-card">
+                <h2>⚙️ AI 顧問</h2>
+                <p>自動化流程與系統規劃，整理成流程藍圖與下一步。</p>
+                <button onclick="useModeExample('consultant', '我想把每週手動整理 Excel 報表的工作自動化，資料來源是系統匯出的 CSV')">一鍵帶入範例</button>
+            </article>
+            <article class="mode-card">
+                <h2>🎨 圖片提示詞</h2>
+                <p>把圖片想法整理成主體／風格／場景藍圖與完整提示詞。</p>
+                <button onclick="useModeExample('image', '我想生成一台未來感黑色電動機車，雨後夜晚城市街道，霓虹反光')">一鍵帶入範例</button>
+            </article>
+        </section>
+
         <section class="quick-actions">
-            <button onclick="quickFill('我想生成一張圖片，但不知道怎麼描述')">🎨 生成圖片</button>
-            <button onclick="quickFill('我想把工作流程自動化，例如每週手動整理報表')">⚙️ 自動化流程</button>
-            <button onclick="quickFill('我想整理一個創業或產品想法')">🚀 創業需求</button>
-            <button onclick="showTemplates()">📋 需求範本</button>
+            <button onclick="showTemplates()">📋 更多需求範本</button>
         </section>
 
         <!-- 需求範本 Modal -->
@@ -152,6 +200,7 @@
             </select>
             <button onclick="resetChat()">重置對話</button>
             <button onclick="toggleComposite()" style="border:1px solid #a78bfa; color:#a78bfa; background:transparent; padding:7px 12px; border-radius:8px; font-size:12px; cursor:pointer; white-space:nowrap;">🖼 圖片合成</button>
+            <span id="compositeKeyBadge" class="key-badge key-badge-missing">需自備 Replicate API Key</span>
         </div>
 
         <p id="intentStatus" class="intent-status">目前：自動判斷模式</p>
@@ -334,6 +383,120 @@ let currentProject = "";
 let lastReply = "";
 let lastPromptUsed = "";
 
+// ── 使用者自備金鑰（BYOK）：只存自己瀏覽器 localStorage，header 當次傳給後端 ──
+const SERVER_DEMO = {{ demo_mode|tojson }};
+const SERVER_IMAGE_CONNECTED = {{ server_image_connected|tojson }};
+const DB_BACKEND_LABEL = {{ ("本地 SQLite（降級）" if db_backend == "sqlite" else "PostgreSQL")|tojson }};
+const LS_ANTHROPIC = "aica_anthropic_key";
+const LS_REPLICATE = "aica_replicate_token";
+
+function byokKeys() {
+    return {
+        anthropic: localStorage.getItem(LS_ANTHROPIC) || "",
+        replicate: localStorage.getItem(LS_REPLICATE) || ""
+    };
+}
+
+// 所有同站請求自動帶金鑰 header（後端當次使用、不儲存）
+const _origFetch = window.fetch.bind(window);
+window.fetch = function(url, options) {
+    options = options || {};
+    const isSameSite = typeof url === "string" && url.startsWith("/");
+    if (isSameSite) {
+        const k = byokKeys();
+        const headers = new Headers(options.headers || {});
+        if (k.anthropic) headers.set("X-Anthropic-Api-Key", k.anthropic);
+        if (k.replicate) headers.set("X-Replicate-Api-Token", k.replicate);
+        options = Object.assign({}, options, { headers });
+    }
+    return _origFetch(url, options);
+};
+
+function updateModeBanner() {
+    const k = byokKeys();
+    const banner = document.getElementById("modeBanner");
+    const badge = document.getElementById("compositeKeyBadge");
+    const realModel = !!k.anthropic || !SERVER_DEMO;
+    const realImage = !!k.replicate || SERVER_IMAGE_CONNECTED;
+    if (realModel) {
+        banner.className = "demo-banner real-banner";
+        banner.innerHTML = "✅ 真實模式：已連接 Anthropic 真實模型" +
+            (realImage ? "，Replicate 生圖可用。" : "；尚未填 Replicate Token，生圖／圖片合成需自備 Replicate API Key。") +
+            "金鑰只存你的瀏覽器、伺服器不儲存；清除瀏覽器資料即消失，共用電腦請勿儲存。";
+    } else {
+        banner.className = "demo-banner";
+        banner.innerHTML = "🧪 Demo 模式：未連接真實模型（Anthropic / Replicate），回覆為預錄範例；" +
+            "資料庫後端：" + DB_BACKEND_LABEL + "。" +
+            "在下方設定面板輸入你自己的金鑰即可切換真實模式（金鑰只存你的瀏覽器）。";
+    }
+    if (badge) {
+        if (k.replicate) {
+            badge.className = "key-badge key-badge-ok";
+            badge.innerText = "✅ 已填 Replicate 金鑰，可用";
+        } else if (SERVER_IMAGE_CONNECTED) {
+            badge.className = "key-badge key-badge-ok";
+            badge.innerText = "✅ 伺服器已設定 Replicate，可用";
+        } else {
+            badge.className = "key-badge key-badge-missing";
+            badge.innerText = "需自備 Replicate API Key";
+        }
+    }
+}
+
+function toggleKeyVisibility(id, btn) {
+    const input = document.getElementById(id);
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.innerText = show ? "隱藏" : "顯示";
+}
+
+function saveByokKeys() {
+    const a = document.getElementById("anthropicKeyInput").value.trim();
+    const r = document.getElementById("replicateTokenInput").value.trim();
+    if (a) localStorage.setItem(LS_ANTHROPIC, a); else localStorage.removeItem(LS_ANTHROPIC);
+    if (r) localStorage.setItem(LS_REPLICATE, r); else localStorage.removeItem(LS_REPLICATE);
+    updateModeBanner();
+    document.getElementById("byokStatus").innerText =
+        (a || r) ? "已儲存到你的瀏覽器（伺服器不儲存）。" : "未輸入任何金鑰，維持 Demo 模式。";
+}
+
+async function verifyByokKeys() {
+    const status = document.getElementById("byokStatus");
+    const a = document.getElementById("anthropicKeyInput").value.trim();
+    const r = document.getElementById("replicateTokenInput").value.trim();
+    if (!a && !r) { status.innerText = "請先輸入 Anthropic API Key 或 Replicate API Token 再測試。"; return; }
+    status.innerText = "測試連線中...";
+    try {
+        const headers = { "Content-Type": "application/json" };
+        if (a) headers["X-Anthropic-Api-Key"] = a;
+        if (r) headers["X-Replicate-Api-Token"] = r;
+        const data = await fetch("/api/settings/verify", { method: "POST", headers, body: "{}" }).then(x => x.json());
+        if (data.error) { status.innerText = data.error; return; }
+        const parts = [];
+        if (data.anthropic) parts.push((data.anthropic.ok ? "✅ " : "❌ ") + data.anthropic.message);
+        if (data.replicate) parts.push((data.replicate.ok ? "✅ " : "❌ ") + data.replicate.message);
+        status.innerText = parts.join("；");
+    } catch (e) {
+        status.innerText = "測試連線失敗，請確認網路後再試。";
+    }
+}
+
+function clearByokKeys() {
+    localStorage.removeItem(LS_ANTHROPIC);
+    localStorage.removeItem(LS_REPLICATE);
+    document.getElementById("anthropicKeyInput").value = "";
+    document.getElementById("replicateTokenInput").value = "";
+    updateModeBanner();
+    document.getElementById("byokStatus").innerText = "金鑰已清除，回到 Demo 模式。";
+}
+
+window.addEventListener("load", function() {
+    const k = byokKeys();
+    document.getElementById("anthropicKeyInput").value = k.anthropic;
+    document.getElementById("replicateTokenInput").value = k.replicate;
+    updateModeBanner();
+});
+
 // ── Changelog ────────────────────────────────────────
 document.getElementById("changelogHeader").addEventListener("click", function() {
     const body = document.getElementById("changelogBody");
@@ -352,6 +515,16 @@ function useTemplate(text) {
     document.getElementById("messageInput").focus();
 }
 function quickFill(text) { document.getElementById("messageInput").value = text; }
+
+const MODE_LABELS = { clarify: "需求澄清模式", consultant: "AI 顧問模式", image: "圖片提示詞模式" };
+function useModeExample(mode, text) {
+    const select = document.getElementById("mode");
+    select.value = mode;
+    document.getElementById("intentStatus").innerText = "目前：" + (MODE_LABELS[mode] || mode) + "（範例已帶入，按送出看藍圖）";
+    const input = document.getElementById("messageInput");
+    input.value = text;
+    input.focus();
+}
 
 // ── Mode Change ───────────────────────────────────────
 document.getElementById("mode").addEventListener("change", async function() { await resetChat(); });
@@ -413,12 +586,12 @@ async function sendMessage() {
                         copyBtn.onclick = () => { navigator.clipboard.writeText(fullText); alert("已複製"); };
                         wrapper.appendChild(copyBtn);
                     }
-                    if (json.error) bubble.innerText = "❌ 錯誤：" + json.error;
+                    if (json.error) bubble.innerText = "⚠️ " + json.error;
                 } catch(e) {}
             }
         }
     } catch(e) {
-        bubble.innerText = "❌ 連線失敗，請重試";
+        bubble.innerText = "⚠️ 連線失敗，模型可能未連線。請確認伺服器與網路後重新送出，你的輸入已保留在對話中。";
     }
 }
 
@@ -682,11 +855,23 @@ function shareGeneratedImage() {
 
 // ── Composite ─────────────────────────────────────────
 function toggleComposite() {
+    const k = byokKeys();
+    if (!k.replicate && !SERVER_IMAGE_CONNECTED) {
+        alert("圖片合成需要 Replicate API Token，本示範站沒有內建任何 API Key。\n請在上方「自備金鑰設定」輸入你自己的 Replicate API Token（只存你的瀏覽器，伺服器不儲存）後再使用；未填金鑰時不會生成假圖片。");
+        document.getElementById("replicateTokenInput").focus();
+        document.getElementById("replicateTokenInput").scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+    }
     const a = document.getElementById("compositeArea");
     a.style.display = a.style.display === "none" ? "block" : "none";
 }
 
 async function compositeImages() {
+    const k = byokKeys();
+    if (!k.replicate && !SERVER_IMAGE_CONNECTED) {
+        alert("圖片合成需要自備 Replicate API Key，本站沒有內建金鑰，不會生成假圖片。請先在設定面板填入 Token。");
+        return;
+    }
     const su = document.getElementById("subjectSelect").value;
     const bu = document.getElementById("bgSelect").value;
     if (!su || !bu) { alert("請選擇主體圖和背景圖"); return; }

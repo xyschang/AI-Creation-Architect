@@ -1,8 +1,6 @@
 from engines.ai_roles import consultant_roles, clarify_roles, image_prompt_roles, startup_roles
 from engines.providers.provider_factory import get_ai_provider
 
-ask_model = get_ai_provider()
-
 
 def get_roles(mode_name):
     if mode_name == "consultant":
@@ -16,7 +14,7 @@ def get_roles(mode_name):
     return "需求澄清模式", clarify_roles
 
 
-def ask_ai(role_name, role_prompt, user_message, conversation_history, previous_answers="", character_profile=""):
+def ask_ai(role_name, role_prompt, user_message, conversation_history, previous_answers="", character_profile="", api_key=None):
     prompt = f"""
 你是{role_name}
 
@@ -40,10 +38,10 @@ def ask_ai(role_name, role_prompt, user_message, conversation_history, previous_
 2. 這是內部分析，不要寫太多廢話
 3. 重點是幫助最後整合 AI 判斷
 """
-    return ask_model(prompt)
+    return get_ai_provider(api_key)(prompt)
 
 
-def summarize_answers(mode_display_name, user_message, conversation_history, all_answers, character_profile=""):
+def summarize_answers(mode_display_name, user_message, conversation_history, all_answers, character_profile="", api_key=None):
 
     if mode_display_name == "圖片提示詞模式":
         task_rule = """
@@ -224,7 +222,7 @@ def summarize_answers(mode_display_name, user_message, conversation_history, all
 6. 保留原本藍圖中沒被明確修改的部分
 """
 
-    return ask_model(prompt)
+    return get_ai_provider(api_key)(prompt)
 
 
 def extract_blueprint(reply):
@@ -264,7 +262,7 @@ def extract_blueprint(reply):
     return reply[start:].strip()
 
 
-def run_ai_round(mode_name, user_message, conversation_history, character_profile=""):
+def run_ai_round(mode_name, user_message, conversation_history, character_profile="", api_key=None):
     mode_display_name, selected_roles = get_roles(mode_name)
 
     all_answers = ""
@@ -272,13 +270,13 @@ def run_ai_round(mode_name, user_message, conversation_history, character_profil
         answer = ask_ai(
             role_name, role_prompt,
             user_message, conversation_history,
-            all_answers, character_profile
+            all_answers, character_profile, api_key=api_key
         )
         all_answers += f"\n\n【{role_name}】\n{answer}"
 
     final_answer = summarize_answers(
         mode_display_name, user_message,
-        conversation_history, all_answers, character_profile
+        conversation_history, all_answers, character_profile, api_key=api_key
     )
 
     updated_character_profile = character_profile

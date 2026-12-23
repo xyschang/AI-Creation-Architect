@@ -1,9 +1,7 @@
 from engines.providers.provider_factory import get_ai_provider
 
-ask_model = get_ai_provider()
 
-
-def detect_intent(user_message):
+def detect_intent(user_message, api_key=None):
     prompt = f"""
 請判斷使用者需求最適合哪一種模式。
 
@@ -25,7 +23,7 @@ clarify
 """
 
     try:
-        answer = ask_model(prompt).strip().lower()
+        answer = get_ai_provider(api_key)(prompt).strip().lower()
 
         # 只取第一個字，防止 AI 多輸出東西
         for mode in ["image", "automation", "startup", "clarify"]:

@@ -5,9 +5,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-client = anthropic.Anthropic(
-    api_key=os.getenv("ANTHROPIC_API_KEY")
-)
+_client = None
+
+
+def _get_client(api_key=None):
+    """Lazy init；使用者自備金鑰每次建獨立 client，不快取。"""
+    if api_key:
+        return anthropic.Anthropic(api_key=api_key)
+    global _client
+    if _client is None:
+        _client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    return _client
 
 PROMPT = """
 請用繁體中文分析這張圖片，並整理成 Generation Blueprint。
@@ -92,7 +100,7 @@ def _get_media_type(image_path: str) -> str:
     return mapping.get(ext, "image/jpeg")
 
 
-def analyze_image(image_path: str) -> str:
+def analyze_image(image_path: str, api_key: str = None) -> str:
     """
     傳入圖片路徑（相對或絕對），用 Claude Vision 分析並回傳 blueprint 文字。
     """
@@ -105,7 +113,7 @@ def analyze_image(image_path: str) -> str:
     media_type = _get_media_type(image_path)
 
     try:
-        message = client.messages.create(
+        message = _get_client(api_key).messages.create(
             model="claude-sonnet-4-6",
             max_tokens=2048,
             messages=[
@@ -131,10 +139,11 @@ def analyze_image(image_path: str) -> str:
         return message.content[0].text
 
     except anthropic.AuthenticationError:
-        return "❌ API Key 無效，請檢查 .env 的 ANTHROPIC_API_KEY"
+        return "❌ Anthropic API Key 無效，請檢查設定面板輸入的金鑰（或伺服器 .env 的 ANTHROPIC_API_KEY）"
 
     except anthropic.RateLimitError:
         return "❌ 超過使用限制，請稍後再試"
 
     except Exception as e:
-        return f"❌ Claude Vision 錯誤：{str(e)}"
+        from engines.byok import scrub_secrets
+        return f"❌ Claude Vision 錯誤：{scrub_secrets(str(e), [api_key, os.getenv('ANTHROPIC_API_KEY')])}"

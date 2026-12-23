@@ -9,3 +9,5 @@ projects/
 venv/
 
 .DS_Store
+# Demo 降級本地資料庫
+local_data.db

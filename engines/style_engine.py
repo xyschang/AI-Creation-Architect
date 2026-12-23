@@ -5,7 +5,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+_client = None
+
+
+def _get_client(api_key=None):
+    """Lazy init；使用者自備金鑰每次建獨立 client，不快取。"""
+    if api_key:
+        return anthropic.Anthropic(api_key=api_key)
+    global _client
+    if _client is None:
+        _client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    return _client
 
 STYLE_PROMPT = """
 請分析這張圖片的視覺風格，用以下 JSON 格式回答，不要加任何多餘說明，只輸出 JSON：
@@ -33,7 +43,7 @@ def _get_media_type(image_path: str) -> str:
     return mapping.get(ext, "image/jpeg")
 
 
-def analyze_style(image_path: str) -> dict:
+def analyze_style(image_path: str, api_key: str = None) -> dict:
     """
     分析圖片風格，回傳 dict：
     {
@@ -55,7 +65,7 @@ def analyze_style(image_path: str) -> dict:
     media_type = _get_media_type(image_path)
 
     try:
-        message = client.messages.create(
+        message = _get_client(api_key).messages.create(
             model="claude-sonnet-4-6",
             max_tokens=1024,
             messages=[
@@ -87,7 +97,8 @@ def analyze_style(image_path: str) -> dict:
         return parsed
 
     except Exception as e:
-        return {"error": str(e), "raw": ""}
+        from engines.byok import scrub_secrets
+        return {"error": scrub_secrets(str(e), [api_key, os.getenv("ANTHROPIC_API_KEY")]), "raw": ""}
 
 
 def build_style_prompt(styles: list) -> str:

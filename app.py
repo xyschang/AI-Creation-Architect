@@ -7,7 +7,13 @@ from engines.style_engine import analyze_style, build_style_prompt
 from managers.project_manager import (
     list_projects, load_project, save_project, delete_project
 )
-from db import init_db, save_style, get_styles, delete_style, save_generated_image, get_generated_images
+from db import init_db, save_style, get_styles, delete_style, save_generated_image, get_generated_images, get_generated_image_by_id
+import db as db_module
+from engines.byok import scrub_secrets
+from engines.demo_engine import (
+    is_demo_mode, detect_demo_intent, demo_round, demo_prompt,
+    demo_n8n_json, demo_vision_analysis, demo_style,
+)
 import os
 from werkzeug.utils import secure_filename
 
@@ -18,6 +24,38 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 
 init_db()
+
+# 無金鑰時自動降級為預錄範例回覆，讓展示者不用任何金鑰就能走完
+# 模式切換 → 藍圖 → 專案儲存動線。使用者也可在頁面設定面板輸入自己的
+# Anthropic / Replicate 金鑰（BYOK）：金鑰只存瀏覽器 localStorage，
+# 透過 header 傳給後端當次使用，後端不儲存、不寫 log、不回傳值。
+SERVER_DEMO_MODE = is_demo_mode()
+print(f"伺服器預設模式：{'Demo（預錄範例）' if SERVER_DEMO_MODE else '真實模型'}／資料庫：{db_module.DB_BACKEND}")
+
+DEMO_IMAGE_ERROR = ("尚未連接真實模型，無法真的生圖。請在頁面設定面板輸入你自己的 "
+                    "Anthropic API Key 與 Replicate API Token（只存你的瀏覽器，伺服器不儲存），"
+                    "或由伺服器設定環境變數。藍圖與提示詞動線可正常展示。")
+
+
+def _header_key(name):
+    return request.headers.get(name, "").strip()
+
+
+def _anthropic_key():
+    """使用者自備金鑰（header）優先，其次伺服器環境變數。"""
+    return _header_key("X-Anthropic-Api-Key") or os.getenv("ANTHROPIC_API_KEY", "")
+
+
+def _replicate_token():
+    return _header_key("X-Replicate-Api-Token") or os.getenv("REPLICATE_API_TOKEN", "")
+
+
+def _is_demo():
+    return is_demo_mode(api_key=_header_key("X-Anthropic-Api-Key") or None)
+
+
+def _scrub(text):
+    return scrub_secrets(text, [_anthropic_key(), _replicate_token()])
 
 conversation_history = ""
 image_blueprint = ""
@@ -43,7 +81,64 @@ def update_blueprint(blueprint_type, new_blueprint):
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template(
+        "index.html",
+        demo_mode=SERVER_DEMO_MODE,
+        db_backend=db_module.DB_BACKEND,
+        server_image_connected=bool(os.getenv("REPLICATE_API_TOKEN")),
+    )
+
+
+@app.route("/api/status")
+def api_status():
+    """展示／驗證用：目前是否為 Demo 降級、資料庫後端為何。"""
+    demo = _is_demo()
+    return jsonify({
+        "demo_mode": demo,
+        "model_connected": not demo,
+        "db_backend": db_module.DB_BACKEND,
+        "image_gen_connected": bool(_replicate_token()),
+        "byok_anthropic_provided": bool(_header_key("X-Anthropic-Api-Key")),
+        "byok_replicate_provided": bool(_header_key("X-Replicate-Api-Token")),
+    })
+
+
+@app.route("/api/settings/verify", methods=["POST"])
+def api_settings_verify():
+    """測試使用者自備金鑰是否可用。只回成功／友善錯誤，不回傳金鑰值。"""
+    anthropic_key = _header_key("X-Anthropic-Api-Key")
+    replicate_token = _header_key("X-Replicate-Api-Token")
+    if not anthropic_key and not replicate_token:
+        return jsonify({"error": "請先輸入 Anthropic API Key 或 Replicate API Token 再測試連線。"}), 400
+
+    result = {}
+    if anthropic_key:
+        try:
+            import anthropic
+            client = anthropic.Anthropic(api_key=anthropic_key, timeout=15.0)
+            client.models.list(limit=1)
+            result["anthropic"] = {"ok": True, "message": "Anthropic 連線成功"}
+        except Exception as e:
+            name = type(e).__name__
+            if "Authentication" in name or "401" in str(e):
+                msg = "Anthropic API Key 無效，請確認金鑰是否正確、是否已啟用。"
+            else:
+                msg = f"Anthropic 連線失敗：{_scrub(str(e))}"
+            result["anthropic"] = {"ok": False, "message": msg}
+    if replicate_token:
+        try:
+            import replicate
+            client = replicate.Client(api_token=replicate_token, timeout=15.0)
+            client.accounts.current()
+            result["replicate"] = {"ok": True, "message": "Replicate 連線成功"}
+        except Exception as e:
+            text = str(e)
+            if "401" in text or "403" in text or "unauthorized" in text.lower():
+                msg = "Replicate API Token 無效，請確認 Token 是否正確。"
+            else:
+                msg = f"Replicate 連線失敗：{_scrub(text)}"
+            result["replicate"] = {"ok": False, "message": msg}
+    return jsonify(result)
 
 
 @app.route("/chat", methods=["POST"])
@@ -57,10 +152,14 @@ def chat_api():
 
     blueprint_type = "general"
 
-    if mode == "auto":
+    if mode == "auto" and _is_demo():
+        intent = detect_demo_intent(user_message)
+        mode = intent["mode"]
+        blueprint_type = intent["blueprint"]
+    elif mode == "auto":
         # 安全處理 detect_intent 可能回傳 None
         try:
-            intent = detect_intent(user_message)
+            intent = detect_intent(user_message, api_key=_anthropic_key())
             if intent and isinstance(intent, dict):
                 mode = intent.get("mode", "clarify")
                 blueprint_type = intent.get("blueprint", "general")
@@ -78,9 +177,20 @@ def chat_api():
     current_blueprint = get_current_blueprint(blueprint_type)
     conversation_history += f"\n使用者：{user_message}"
 
-    reply, updated_blueprint = run_ai_round(
-        mode, user_message, conversation_history, current_blueprint
-    )
+    if _is_demo():
+        reply, updated_blueprint = demo_round(mode, user_message, blueprint_type)
+        if not updated_blueprint:
+            updated_blueprint = current_blueprint
+    else:
+        try:
+            reply, updated_blueprint = run_ai_round(
+                mode, user_message, conversation_history, current_blueprint,
+                api_key=_anthropic_key()
+            )
+        except Exception as e:
+            print(f"模型呼叫失敗：{_scrub(str(e))}")
+            reply = "模型目前未連線或呼叫失敗，請確認設定面板的 Anthropic API Key（或伺服器環境變數）與網路後再試。你的輸入已保留，可直接重新送出。"
+            updated_blueprint = current_blueprint
 
     if blueprint_type in ["image", "workflow", "startup"]:
         update_blueprint(blueprint_type, updated_blueprint)
@@ -108,9 +218,13 @@ def chat_stream_api():
 
     blueprint_type = "general"
 
-    if mode == "auto":
+    if mode == "auto" and _is_demo():
+        intent = detect_demo_intent(user_message)
+        mode = intent["mode"]
+        blueprint_type = intent["blueprint"]
+    elif mode == "auto":
         try:
-            intent = detect_intent(user_message)
+            intent = detect_intent(user_message, api_key=_anthropic_key())
             if intent and isinstance(intent, dict):
                 mode = intent.get("mode", "clarify")
                 blueprint_type = intent.get("blueprint", "general")
@@ -128,10 +242,33 @@ def chat_stream_api():
     current_blueprint = get_current_blueprint(blueprint_type)
     conversation_history += f"\n使用者：{user_message}"
 
+    if _is_demo():
+        import json as json_mod
+
+        def demo_generate():
+            global conversation_history
+            reply, updated_blueprint = demo_round(mode, user_message, blueprint_type)
+            if not updated_blueprint:
+                updated_blueprint = current_blueprint
+            # 逐行串流，維持與真實模型相同的 SSE 格式
+            for line in reply.split("\n"):
+                yield f"data: {json_mod.dumps({'text': line + chr(10)})}\n\n"
+            if blueprint_type in ["image", "workflow", "startup"]:
+                update_blueprint(blueprint_type, updated_blueprint)
+            conversation_history += f"\nAI顧問：{reply}"
+            yield f"data: {json_mod.dumps({'done': True, 'blueprint': updated_blueprint, 'blueprint_type': blueprint_type, 'full_reply': reply})}\n\n"
+
+        return Response(stream_with_context(demo_generate()), mimetype="text/event-stream")
+
     import anthropic
     import json as json_mod
 
-    client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    anthropic_key = _anthropic_key()
+    try:
+        client = anthropic.Anthropic(api_key=anthropic_key)
+    except Exception as e:
+        print(f"串流模型連線失敗：{_scrub(str(e))}")
+        return jsonify({"error": "模型目前未連線或呼叫失敗，請確認設定面板的 Anthropic API Key（或伺服器環境變數）與網路後再試。"}), 502
 
     from engines.ai_roles import consultant_roles, clarify_roles, image_prompt_roles, startup_roles
 
@@ -164,7 +301,8 @@ def chat_stream_api():
                     yield f"data: {json_mod.dumps({'text': text})}\n\n"
 
         except Exception as e:
-            yield f"data: {json_mod.dumps({'error': str(e)})}\n\n"
+            print(f"串流模型呼叫失敗：{_scrub(str(e))}")
+            yield f"data: {json_mod.dumps({'error': '模型目前未連線或呼叫失敗，請確認設定面板的 Anthropic API Key（或伺服器環境變數）與網路後再試。'})}\n\n"
             return
 
         # 完成後送出 blueprint 資訊
@@ -218,7 +356,7 @@ def analyze_image_api():
     if not image_url:
         return jsonify({"error": "沒有收到圖片路徑"})
     image_path = image_url.lstrip("/")
-    result = analyze_image(image_path)
+    result = demo_vision_analysis() if _is_demo() else analyze_image(image_path, api_key=_anthropic_key())
     image_blueprint = result
     conversation_history += f"\nVision分析：{result}"
     return jsonify({"analysis": result, "blueprint": image_blueprint, "blueprint_type": "image"})
@@ -233,7 +371,7 @@ def analyze_style_api():
     if not project_name: return jsonify({"error": "請先設定專案名稱"})
 
     image_path = image_url.lstrip("/")
-    result = analyze_style(image_path)
+    result = demo_style() if _is_demo() else analyze_style(image_path, api_key=_anthropic_key())
     if "error" in result: return jsonify({"error": result["error"]})
 
     save_style(project_name, image_url, result.get("raw", ""), result)
@@ -261,6 +399,8 @@ def delete_style_api():
 @app.route("/generate_with_style", methods=["POST"])
 def generate_with_style_api():
     global image_blueprint, conversation_history
+    if _is_demo():
+        return jsonify({"error": DEMO_IMAGE_ERROR})
     data = request.get_json()
     project_name = data.get("project_name", "").strip()
     if not project_name: return jsonify({"error": "請提供專案名稱"})
@@ -271,7 +411,7 @@ def generate_with_style_api():
     style_summary = build_style_prompt(styles)
 
     from engines.providers.provider_factory import get_ai_provider
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     prompt = f"""
 你是 AI Creation Architect。
@@ -287,7 +427,7 @@ def generate_with_style_api():
 """
 
     en_prompt = ask_model(prompt)
-    image_url = generate_image(en_prompt)
+    image_url = generate_image(en_prompt, api_token=_replicate_token())
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
 
@@ -311,8 +451,13 @@ def generate_prompt_api():
     if not image_blueprint:
         return jsonify({"error": "目前沒有生成藍圖，請先輸入需求或分析圖片。"})
 
+    if _is_demo():
+        result = demo_prompt(image_blueprint)
+        conversation_history += f"\nAI生成完整提示詞：{result}"
+        return jsonify({"prompt": result})
+
     from engines.providers.provider_factory import get_ai_provider
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     prompt = f"""
 你是 AI Creation Architect，把圖片創作藍圖轉成 AI 圖像生成提示詞。
@@ -333,15 +478,17 @@ def generate_prompt_api():
 @app.route("/generate_image", methods=["POST"])
 def generate_image_api():
     global image_blueprint, conversation_history
+    if _is_demo():
+        return jsonify({"error": DEMO_IMAGE_ERROR})
     if not image_blueprint:
         return jsonify({"error": "目前沒有生成藍圖，請先輸入需求或分析圖片。"})
 
     from engines.providers.provider_factory import get_ai_provider
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     prompt = f"把以下藍圖轉成 FLUX 英文提示詞，只輸出提示詞，150字以內：\n{image_blueprint}"
     en_prompt = ask_model(prompt)
-    image_url = generate_image(en_prompt)
+    image_url = generate_image(en_prompt, api_token=_replicate_token())
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
 
@@ -353,13 +500,15 @@ def generate_image_api():
 @app.route("/generate_multiple", methods=["POST"])
 def generate_multiple_api():
     global image_blueprint, conversation_history
+    if _is_demo():
+        return jsonify({"error": DEMO_IMAGE_ERROR})
     if not image_blueprint:
         return jsonify({"error": "目前沒有生成藍圖，請先輸入需求或分析圖片。"})
 
     from engines.providers.provider_factory import get_ai_provider
     import concurrent.futures
 
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     prompt = f"""把以下藍圖轉成 FLUX 英文提示詞，只輸出提示詞，150字以內：
 
@@ -367,9 +516,11 @@ def generate_multiple_api():
 
     en_prompt = ask_model(prompt)
 
-    # 並行生成 4 張
+    # 並行生成 4 張（先捕捉 token，子執行緒沒有 request context）
+    replicate_token = _replicate_token()
+
     def gen_one(_):
-        return generate_image(en_prompt)
+        return generate_image(en_prompt, api_token=replicate_token)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(gen_one, range(4)))
@@ -462,6 +613,8 @@ def history_api():
 @app.route("/refine_image", methods=["POST"])
 def refine_image_api():
     global image_blueprint, conversation_history
+    if _is_demo():
+        return jsonify({"error": DEMO_IMAGE_ERROR})
     data = request.get_json()
     instruction = data.get("instruction", "").strip()
     last_prompt = data.get("last_prompt", "").strip()
@@ -472,7 +625,7 @@ def refine_image_api():
         return jsonify({"error": "沒有上一張圖的提示詞"})
 
     from engines.providers.provider_factory import get_ai_provider
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     prompt = f"""
 你是圖片提示詞優化師。
@@ -486,7 +639,7 @@ def refine_image_api():
 請根據修改指示調整提示詞，只輸出新的英文提示詞，不要中文，150字以內。
 """
     new_prompt = ask_model(prompt)
-    image_url = generate_image(new_prompt)
+    image_url = generate_image(new_prompt, api_token=_replicate_token())
 
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
@@ -507,8 +660,11 @@ def export_n8n_api():
     if not workflow_blueprint:
         return jsonify({"error": "目前沒有流程藍圖，請先輸入自動化需求"})
 
+    if _is_demo():
+        return jsonify({"n8n_json": demo_n8n_json()})
+
     from engines.providers.provider_factory import get_ai_provider
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     prompt = f"""
 你是 n8n 自動化工程師。
@@ -540,6 +696,8 @@ def export_n8n_api():
 @app.route("/blend_styles", methods=["POST"])
 def blend_styles_api():
     global image_blueprint, conversation_history
+    if _is_demo():
+        return jsonify({"error": DEMO_IMAGE_ERROR})
     data = request.get_json()
     project_name = data.get("project_name", "").strip()
     style_ids = data.get("style_ids", [])
@@ -557,7 +715,7 @@ def blend_styles_api():
 
     from engines.style_engine import build_style_prompt
     from engines.providers.provider_factory import get_ai_provider
-    ask_model = get_ai_provider()
+    ask_model = get_ai_provider(_anthropic_key())
 
     style_summary = build_style_prompt(selected)
 
@@ -576,7 +734,7 @@ def blend_styles_api():
 4. 不要 Negative Prompt
 """
     en_prompt = ask_model(prompt)
-    image_url = generate_image(en_prompt)
+    image_url = generate_image(en_prompt, api_token=_replicate_token())
 
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
@@ -589,12 +747,10 @@ def blend_styles_api():
 @app.route("/share/<path:image_id>", methods=["GET"])
 def share_image(image_id):
     from flask import redirect
-    conn = __import__("db").get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT image_url FROM generated_images WHERE id = %s", (image_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
+    try:
+        row = get_generated_image_by_id(image_id)
+    except Exception:
+        row = None
     if not row:
         return "找不到圖片", 404
     return redirect(row["image_url"])
@@ -604,6 +760,8 @@ def share_image(image_id):
 @app.route("/composite_images", methods=["POST"])
 def composite_images_api():
     global conversation_history
+    if _is_demo():
+        return jsonify({"error": DEMO_IMAGE_ERROR})
     data = request.get_json()
     subject_url = data.get("subject_url", "")
     background_url = data.get("background_url", "")
@@ -612,7 +770,10 @@ def composite_images_api():
         return jsonify({"error": "請提供主體圖和背景圖"})
 
     import base64, anthropic
-    client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    try:
+        client = anthropic.Anthropic(api_key=_anthropic_key())
+    except Exception as e:
+        return jsonify({"error": f"模型連線失敗：{_scrub(str(e))}"})
 
     def load_image(url):
         path = url.lstrip("/")
@@ -627,25 +788,29 @@ def composite_images_api():
         subject_data, subject_media = load_image(subject_url)
         bg_data, bg_media = load_image(background_url)
     except Exception as e:
-        return jsonify({"error": f"讀取圖片失敗：{str(e)}"})
+        return jsonify({"error": f"讀取圖片失敗：{_scrub(str(e))}"})
 
-    message = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=500,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "這是主體圖（第一張）和背景圖（第二張）。"},
-                {"type": "image", "source": {"type": "base64", "media_type": subject_media, "data": subject_data}},
-                {"type": "image", "source": {"type": "base64", "media_type": bg_media, "data": bg_data}},
-                {"type": "text", "text": """請分析這兩張圖，生成一段 FLUX 英文提示詞，把第一張圖的主體放進第二張圖的背景場景中。
-只輸出英文提示詞，150字以內，不要說明。"""}
-            ]
-        }]
-    )
+    try:
+        message = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=500,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "這是主體圖（第一張）和背景圖（第二張）。"},
+                    {"type": "image", "source": {"type": "base64", "media_type": subject_media, "data": subject_data}},
+                    {"type": "image", "source": {"type": "base64", "media_type": bg_media, "data": bg_data}},
+                    {"type": "text", "text": """請分析這兩張圖，生成一段 FLUX 英文提示詞，把第一張圖的主體放進第二張圖的背景場景中。
+    只輸出英文提示詞，150字以內，不要說明。"""}
+                ]
+            }]
+        )
+
+    except Exception as e:
+        return jsonify({"error": f"模型呼叫失敗：{_scrub(str(e))}"})
 
     en_prompt = message.content[0].text.strip()
-    image_url = generate_image(en_prompt)
+    image_url = generate_image(en_prompt, api_token=_replicate_token())
 
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
@@ -658,4 +823,8 @@ def composite_images_api():
     return jsonify({"image_url": image_url, "prompt_used": en_prompt})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes"),
+    )
