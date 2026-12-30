@@ -2,7 +2,7 @@ from flask import Flask, render_template, request, jsonify, Response, stream_wit
 from engines.ai_engine import run_ai_round
 from engines.intent_engine import detect_intent
 from engines.vision_engine import analyze_image
-from engines.image_gen_engine import generate_image
+from engines.image_gen_engine import generate_image, comfy_base_url, image_provider
 from engines.style_engine import analyze_style, build_style_prompt
 from managers.project_manager import (
     list_projects, load_project, save_project, delete_project
@@ -32,9 +32,11 @@ init_db()
 SERVER_DEMO_MODE = is_demo_mode()
 print(f"伺服器預設模式：{'Demo（預錄範例）' if SERVER_DEMO_MODE else '真實模型'}／資料庫：{db_module.DB_BACKEND}")
 
-DEMO_IMAGE_ERROR = ("尚未連接真實模型，無法真的生圖。請在頁面設定面板輸入你自己的 "
-                    "Anthropic API Key 與 Replicate API Token（只存你的瀏覽器，伺服器不儲存），"
-                    "或由伺服器設定環境變數。藍圖與提示詞動線可正常展示。")
+DEMO_IMAGE_ERROR = ("目前未連接生圖服務，無法生圖（不會生成假圖片）。"
+                    "生圖預設走本機 ComfyUI：請確認 ComfyUI 已啟動，"
+                    "或設定 COMFYUI_BASE_URL 指向可達的 ComfyUI；"
+                    "雲端部署連不到家裡電腦時需通道位址。"
+                    "藍圖與提示詞功能不受影響。")
 
 
 def _header_key(name):
@@ -85,19 +87,39 @@ def index():
         "index.html",
         demo_mode=SERVER_DEMO_MODE,
         db_backend=db_module.DB_BACKEND,
-        server_image_connected=bool(os.getenv("REPLICATE_API_TOKEN")),
+        server_image_connected=False,  # 真實狀態由 /api/status 實際探測，前端不預先宣稱已連接
     )
+
+
+def _probe(url, timeout=2.0):
+    """實際探測服務是否可達；只回 True/False，不假裝已連接。"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
 
 
 @app.route("/api/status")
 def api_status():
-    """展示／驗證用：目前是否為 Demo 降級、資料庫後端為何。"""
+    """真實狀態：實際探測 Ollama / ComfyUI 連線，不以設定存在冒充已連接。"""
+    from engines.providers.ollama_provider import ollama_base_url, ollama_model
     demo = _is_demo()
+    ai_provider = os.getenv("AI_PROVIDER", "").lower() or (
+        "claude" if _anthropic_key() else "ollama")
+    ollama_reachable = _probe(f"{ollama_base_url()}/api/tags")
+    comfy_reachable = _probe(f"{comfy_base_url()}/system_stats")
     return jsonify({
         "demo_mode": demo,
-        "model_connected": not demo,
+        "ai_provider": ai_provider,
+        "ollama": {"reachable": ollama_reachable, "model": ollama_model()},
+        "anthropic_key_present": bool(_anthropic_key()),
+        "image_provider": image_provider(),
+        "comfyui": {"reachable": comfy_reachable},
+        "image_gen_connected": comfy_reachable if image_provider() != "replicate"
+                               else bool(_replicate_token()),
         "db_backend": db_module.DB_BACKEND,
-        "image_gen_connected": bool(_replicate_token()),
         "byok_anthropic_provided": bool(_header_key("X-Anthropic-Api-Key")),
         "byok_replicate_provided": bool(_header_key("X-Replicate-Api-Token")),
     })
@@ -189,7 +211,7 @@ def chat_api():
             )
         except Exception as e:
             print(f"模型呼叫失敗：{_scrub(str(e))}")
-            reply = "模型目前未連線或呼叫失敗，請確認設定面板的 Anthropic API Key（或伺服器環境變數）與網路後再試。你的輸入已保留，可直接重新送出。"
+            reply = "模型目前未連線或呼叫失敗，請確認 Ollama 是否啟動、或設定面板的 Anthropic API Key 與網路後再試。你的輸入已保留，可直接重新送出。"
             updated_blueprint = current_blueprint
 
     if blueprint_type in ["image", "workflow", "startup"]:
@@ -268,7 +290,7 @@ def chat_stream_api():
         client = anthropic.Anthropic(api_key=anthropic_key)
     except Exception as e:
         print(f"串流模型連線失敗：{_scrub(str(e))}")
-        return jsonify({"error": "模型目前未連線或呼叫失敗，請確認設定面板的 Anthropic API Key（或伺服器環境變數）與網路後再試。"}), 502
+        return jsonify({"error": "模型目前未連線或呼叫失敗，請確認 Ollama 是否啟動、或設定面板的 Anthropic API Key 與網路後再試。"}), 502
 
     from engines.ai_roles import consultant_roles, clarify_roles, image_prompt_roles, startup_roles
 
@@ -302,7 +324,7 @@ def chat_stream_api():
 
         except Exception as e:
             print(f"串流模型呼叫失敗：{_scrub(str(e))}")
-            yield f"data: {json_mod.dumps({'error': '模型目前未連線或呼叫失敗，請確認設定面板的 Anthropic API Key（或伺服器環境變數）與網路後再試。'})}\n\n"
+            yield f"data: {json_mod.dumps({'error': '模型目前未連線或呼叫失敗，請確認 Ollama 是否啟動、或設定面板的 Anthropic API Key 與網路後再試。'})}\n\n"
             return
 
         # 完成後送出 blueprint 資訊
@@ -415,7 +437,7 @@ def generate_with_style_api():
 
     prompt = f"""
 你是 AI Creation Architect。
-請根據以下風格資料與創作藍圖，生成 FLUX 英文提示詞。
+請根據以下風格資料與創作藍圖，生成 ComfyUI 英文提示詞。
 
 【風格資料庫】
 {style_summary}
@@ -427,6 +449,8 @@ def generate_with_style_api():
 """
 
     en_prompt = ask_model(prompt)
+    if en_prompt.startswith("❌"):
+        return jsonify({"error": en_prompt})
     image_url = generate_image(en_prompt, api_token=_replicate_token())
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
@@ -486,8 +510,10 @@ def generate_image_api():
     from engines.providers.provider_factory import get_ai_provider
     ask_model = get_ai_provider(_anthropic_key())
 
-    prompt = f"把以下藍圖轉成 FLUX 英文提示詞，只輸出提示詞，150字以內：\n{image_blueprint}"
+    prompt = f"把以下藍圖轉成 ComfyUI 英文提示詞，只輸出提示詞，150字以內：\n{image_blueprint}"
     en_prompt = ask_model(prompt)
+    if en_prompt.startswith("❌"):
+        return jsonify({"error": en_prompt})
     image_url = generate_image(en_prompt, api_token=_replicate_token())
     if image_url.startswith("ERROR:"):
         return jsonify({"error": image_url.replace("ERROR:", "").strip()})
@@ -510,11 +536,13 @@ def generate_multiple_api():
 
     ask_model = get_ai_provider(_anthropic_key())
 
-    prompt = f"""把以下藍圖轉成 FLUX 英文提示詞，只輸出提示詞，150字以內：
+    prompt = f"""把以下藍圖轉成 ComfyUI 英文提示詞，只輸出提示詞，150字以內：
 
 {image_blueprint}"""
 
     en_prompt = ask_model(prompt)
+    if en_prompt.startswith("❌"):
+        return jsonify({"error": en_prompt})
 
     # 並行生成 4 張（先捕捉 token，子執行緒沒有 request context）
     replicate_token = _replicate_token()
@@ -722,7 +750,7 @@ def blend_styles_api():
     prompt = f"""
 你是風格融合專家。
 
-請把以下 {len(selected)} 種風格融合成一種新風格，生成 FLUX 英文提示詞。
+請把以下 {len(selected)} 種風格融合成一種新風格，生成 ComfyUI 英文提示詞。
 
 風格資料：
 {style_summary}
@@ -734,6 +762,8 @@ def blend_styles_api():
 4. 不要 Negative Prompt
 """
     en_prompt = ask_model(prompt)
+    if en_prompt.startswith("❌"):
+        return jsonify({"error": en_prompt})
     image_url = generate_image(en_prompt, api_token=_replicate_token())
 
     if image_url.startswith("ERROR:"):
@@ -800,7 +830,7 @@ def composite_images_api():
                     {"type": "text", "text": "這是主體圖（第一張）和背景圖（第二張）。"},
                     {"type": "image", "source": {"type": "base64", "media_type": subject_media, "data": subject_data}},
                     {"type": "image", "source": {"type": "base64", "media_type": bg_media, "data": bg_data}},
-                    {"type": "text", "text": """請分析這兩張圖，生成一段 FLUX 英文提示詞，把第一張圖的主體放進第二張圖的背景場景中。
+                    {"type": "text", "text": """請分析這兩張圖，生成一段 ComfyUI 英文提示詞，把第一張圖的主體放進第二張圖的背景場景中。
     只輸出英文提示詞，150字以內，不要說明。"""}
                 ]
             }]

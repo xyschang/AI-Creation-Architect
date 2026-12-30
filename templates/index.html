@@ -55,7 +55,7 @@
                 <div class="changelog-item">
                     <span class="changelog-version">v3.0</span>
                     <span class="changelog-date">2026.06.14</span>
-                    <p>FLUX 一鍵生成圖片、Replicate API 串接</p>
+                    <p>一鍵生成圖片（現改 ComfyUI 本機生圖）</p>
                 </div>
                 <div class="changelog-item">
                     <span class="changelog-version">v2.0</span>
@@ -90,22 +90,22 @@
         <div class="demo-banner" id="modeBanner" role="status"></div>
 
         <!-- 使用者自備金鑰（BYOK）設定面板 -->
-        <section class="byok-panel" aria-label="自備金鑰設定">
-            <h2>🔑 自備金鑰設定（BYOK）</h2>
+        <details class="byok-panel" aria-label="自備金鑰設定">
+            <summary>🔑 連線設定（Ollama / ComfyUI / 自備金鑰）</summary>
             <p class="byok-notice">
                 🔒 <b>金鑰只存在你自己的瀏覽器</b>（localStorage），<b>伺服器不儲存</b>、不寫入資料庫；
                 每次請求透過連線傳給伺服器當次使用，用完即丟。<br>
                 ⚠️ <b>清除瀏覽器資料，金鑰就消失</b>；<b>共用電腦請勿儲存</b>，用完務必按「清除金鑰」。
-                本示範站<b>沒有內建任何 API Key</b>，未填金鑰時為 Demo 預錄範例。
+                本站<b>沒有內建任何 API Key</b>；對話預設可接本機 Ollama、生圖預設接本機 ComfyUI，連不上會誠實顯示未連接，不會假裝已連線。
             </p>
             <div class="byok-grid">
-                <label>Anthropic API Key（對話／Vision／風格分析）
+                <label>Anthropic API Key（備援對話／Vision；本機 Ollama 為主時可不填）
                     <span class="byok-field">
                         <input type="password" id="anthropicKeyInput" autocomplete="off" placeholder="sk-ant-...">
                         <button type="button" onclick="toggleKeyVisibility('anthropicKeyInput', this)">顯示</button>
                     </span>
                 </label>
-                <label>Replicate API Token（FLUX 生圖／圖片合成）
+                <label>Replicate API Token（備援生圖，預設生圖走本機 ComfyUI）
                     <span class="byok-field">
                         <input type="password" id="replicateTokenInput" autocomplete="off" placeholder="r8_...">
                         <button type="button" onclick="toggleKeyVisibility('replicateTokenInput', this)">顯示</button>
@@ -118,7 +118,7 @@
                 <button type="button" onclick="clearByokKeys()">清除金鑰</button>
                 <span id="byokStatus" class="byok-status" role="status"></span>
             </div>
-        </section>
+        </details>
 
         <section class="mode-cards" aria-label="三種模式入口">
             <article class="mode-card">
@@ -200,7 +200,7 @@
             </select>
             <button onclick="resetChat()">重置對話</button>
             <button onclick="toggleComposite()" style="border:1px solid #a78bfa; color:#a78bfa; background:transparent; padding:7px 12px; border-radius:8px; font-size:12px; cursor:pointer; white-space:nowrap;">🖼 圖片合成</button>
-            <span id="compositeKeyBadge" class="key-badge key-badge-missing">需自備 Replicate API Key</span>
+            <span id="compositeKeyBadge" class="key-badge key-badge-missing">生圖狀態檢查中…</span>
         </div>
 
         <p id="intentStatus" class="intent-status">目前：自動判斷模式</p>
@@ -412,34 +412,45 @@ window.fetch = function(url, options) {
     return _origFetch(url, options);
 };
 
-function updateModeBanner() {
-    const k = byokKeys();
+let SERVER_STATUS = null;
+async function updateModeBanner() {
     const banner = document.getElementById("modeBanner");
     const badge = document.getElementById("compositeKeyBadge");
-    const realModel = !!k.anthropic || !SERVER_DEMO;
-    const realImage = !!k.replicate || SERVER_IMAGE_CONNECTED;
-    if (realModel) {
-        banner.className = "demo-banner real-banner";
-        banner.innerHTML = "✅ 真實模式：已連接 Anthropic 真實模型" +
-            (realImage ? "，Replicate 生圖可用。" : "；尚未填 Replicate Token，生圖／圖片合成需自備 Replicate API Key。") +
-            "金鑰只存你的瀏覽器、伺服器不儲存；清除瀏覽器資料即消失，共用電腦請勿儲存。";
-    } else {
-        banner.className = "demo-banner";
-        banner.innerHTML = "🧪 Demo 模式：未連接真實模型（Anthropic / Replicate），回覆為預錄範例；" +
-            "資料庫後端：" + DB_BACKEND_LABEL + "。" +
-            "在下方設定面板輸入你自己的金鑰即可切換真實模式（金鑰只存你的瀏覽器）。";
+    banner.className = "demo-banner";
+    banner.innerText = "連線狀態檢查中…";
+    let st = null;
+    try { st = await fetch("/api/status").then(x => x.json()); } catch (e) { st = null; }
+    SERVER_STATUS = st;
+    const k = byokKeys();
+    if (!st) {
+        banner.innerText = "⚠️ 無法取得連線狀態（/api/status 無回應），不宣稱任何服務已連接。";
+        if (badge) { badge.className = "key-badge key-badge-missing"; badge.innerText = "生圖狀態未知"; }
+        return;
     }
+    const parts = [];
+    if (st.ai_provider === "ollama") {
+        parts.push(st.ollama.reachable
+            ? "✅ Ollama 已連接（模型 " + st.ollama.model + "）"
+            : "❌ Ollama 未連接（請確認 Ollama 已啟動；雲端部署需通道位址）");
+        if (st.anthropic_key_present) parts.push("Anthropic 金鑰已設定（備援，未驗證）");
+    } else if (st.anthropic_key_present) {
+        parts.push("Anthropic 金鑰已設定（尚未驗證連線，可在連線設定按測試）");
+    } else {
+        parts.push("🧪 未連接 AI 模型：回覆為預錄範例（Demo），不是真實 AI 輸出");
+    }
+    if (st.image_provider === "replicate") {
+        parts.push(st.image_gen_connected ? "生圖：Replicate Token 已設定（未驗證）" : "❌ 生圖未連接（Replicate 無 Token）");
+    } else {
+        parts.push(st.comfyui.reachable ? "✅ ComfyUI 已連接，生圖可用" : "❌ ComfyUI 未連接，生圖不可用（不會生成假圖片）");
+    }
+    banner.className = "demo-banner" + ((st.ollama.reachable || st.anthropic_key_present) ? " real-banner" : "");
+    banner.innerText = parts.join("；") + "。";
     if (badge) {
-        if (k.replicate) {
-            badge.className = "key-badge key-badge-ok";
-            badge.innerText = "✅ 已填 Replicate 金鑰，可用";
-        } else if (SERVER_IMAGE_CONNECTED) {
-            badge.className = "key-badge key-badge-ok";
-            badge.innerText = "✅ 伺服器已設定 Replicate，可用";
-        } else {
-            badge.className = "key-badge key-badge-missing";
-            badge.innerText = "需自備 Replicate API Key";
-        }
+        const imgOk = st.image_provider === "replicate" ? !!k.replicate || st.image_gen_connected : st.comfyui.reachable;
+        badge.className = "key-badge " + (imgOk ? "key-badge-ok" : "key-badge-missing");
+        badge.innerText = imgOk
+            ? (st.image_provider === "replicate" ? "生圖：Replicate 已設定" : "✅ ComfyUI 已連接")
+            : "❌ 生圖未連接";
     }
 }
 
@@ -457,7 +468,7 @@ function saveByokKeys() {
     if (r) localStorage.setItem(LS_REPLICATE, r); else localStorage.removeItem(LS_REPLICATE);
     updateModeBanner();
     document.getElementById("byokStatus").innerText =
-        (a || r) ? "已儲存到你的瀏覽器（伺服器不儲存）。" : "未輸入任何金鑰，維持 Demo 模式。";
+        (a || r) ? "已儲存到你的瀏覽器（伺服器不儲存）。" : "未輸入任何金鑰。";
 }
 
 async function verifyByokKeys() {
@@ -487,7 +498,7 @@ function clearByokKeys() {
     document.getElementById("anthropicKeyInput").value = "";
     document.getElementById("replicateTokenInput").value = "";
     updateModeBanner();
-    document.getElementById("byokStatus").innerText = "金鑰已清除，回到 Demo 模式。";
+    document.getElementById("byokStatus").innerText = "金鑰已清除。";
 }
 
 window.addEventListener("load", function() {
@@ -769,7 +780,7 @@ function showGeneratedImage(imageUrl, promptUsed) {
 async function generateImage() {
     const btn = document.querySelector(".generate-image-btn");
     btn.disabled = true; btn.innerText = "⏳ 生成中...";
-    addMessage("🎨 FLUX 生成中，約 15~30 秒...", "ai-message loading");
+    addMessage("🎨 ComfyUI 生成中，本機 GPU 運算需一些時間...", "ai-message loading");
     try {
         const data = await fetch("/generate_image", { method:"POST" }).then(r=>r.json());
         removeLoading();
@@ -856,10 +867,8 @@ function shareGeneratedImage() {
 // ── Composite ─────────────────────────────────────────
 function toggleComposite() {
     const k = byokKeys();
-    if (!k.replicate && !SERVER_IMAGE_CONNECTED) {
-        alert("圖片合成需要 Replicate API Token，本示範站沒有內建任何 API Key。\n請在上方「自備金鑰設定」輸入你自己的 Replicate API Token（只存你的瀏覽器，伺服器不儲存）後再使用；未填金鑰時不會生成假圖片。");
-        document.getElementById("replicateTokenInput").focus();
-        document.getElementById("replicateTokenInput").scrollIntoView({ behavior: "smooth", block: "center" });
+    if (!(SERVER_STATUS && SERVER_STATUS.comfyui && SERVER_STATUS.comfyui.reachable) && !k.replicate) {
+        alert("生圖服務未連接：ComfyUI 目前連不上，也沒有備援 Replicate Token。\n請確認 ComfyUI 已啟動後再試；未連接時不會生成假圖片。");
         return;
     }
     const a = document.getElementById("compositeArea");
@@ -868,8 +877,8 @@ function toggleComposite() {
 
 async function compositeImages() {
     const k = byokKeys();
-    if (!k.replicate && !SERVER_IMAGE_CONNECTED) {
-        alert("圖片合成需要自備 Replicate API Key，本站沒有內建金鑰，不會生成假圖片。請先在設定面板填入 Token。");
+    if (!(SERVER_STATUS && SERVER_STATUS.comfyui && SERVER_STATUS.comfyui.reachable) && !k.replicate) {
+        alert("生圖服務未連接：ComfyUI 目前連不上，不會生成假圖片。請確認 ComfyUI 已啟動後再試。");
         return;
     }
     const su = document.getElementById("subjectSelect").value;

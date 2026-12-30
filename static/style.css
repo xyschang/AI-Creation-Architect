@@ -769,3 +769,53 @@ textarea::placeholder { color: #444; }
     .byok-panel { margin: 6px 12px 8px; }
     .byok-grid { grid-template-columns: 1fr; }
 }
+
+/* ── 2026-12-30 簡化＋美化 ───────────────────────────── */
+:root {
+    --bg: #0f1117; --panel: #171a23; --panel-2: #1d212e;
+    --line: #262b3a; --text: #eceef4; --muted: #9aa3b5;
+    --accent: #7c7ff5; --accent-2: #a78bfa; --radius: 14px;
+}
+body { background: var(--bg); color: var(--text); }
+.chat-main { max-width: 860px; margin: 0 auto; width: 100%; }
+.chat-header { padding: 22px 20px 6px; text-align: left; }
+.chat-header h1 { font-size: 24px; letter-spacing: .02em; margin: 0 0 4px; }
+.chat-header p { color: var(--muted); font-size: 13px; margin: 0; }
+.demo-banner {
+    margin: 12px 20px 0; padding: 10px 14px; border-radius: var(--radius);
+    background: var(--panel); border: 1px solid var(--line);
+    color: var(--muted); font-size: 12.5px; line-height: 1.6;
+}
+.demo-banner.real-banner { border-color: #2e4a38; color: #b9d8c2; }
+.byok-panel {
+    margin: 10px 20px 0; padding: 12px 14px; border-radius: var(--radius);
+    background: var(--panel); border: 1px solid var(--line);
+}
+.byok-panel summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text); }
+.byok-panel[open] summary { margin-bottom: 10px; }
+.mode-cards { gap: 10px; margin: 14px 20px 0; }
+.mode-card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 14px; transition: border-color .15s;
+}
+.mode-card:hover { border-color: var(--accent); }
+.mode-card button { border-radius: 9px; }
+.quick-actions { margin: 10px 20px 0; }
+.control-bar, .image-upload-area, .input-box { margin-left: 20px; margin-right: 20px; }
+.chat-box {
+    margin: 12px 20px; border-radius: var(--radius);
+    background: var(--panel); border: 1px solid var(--line);
+}
+.input-box textarea {
+    border-radius: var(--radius); background: var(--panel-2);
+    border: 1px solid var(--line); color: var(--text); padding: 12px 14px;
+}
+.input-box textarea:focus { outline: none; border-color: var(--accent); }
+.sidebar, .blueprint-panel { background: var(--panel); }
+button { transition: background .15s, border-color .15s; }
+@media (max-width: 720px) {
+    .chat-header, .demo-banner, .byok-panel, .mode-cards,
+    .quick-actions, .control-bar, .image-upload-area,
+    .chat-box, .input-box { margin-left: 12px; margin-right: 12px; }
+    .chat-header { padding-left: 4px; }
+}

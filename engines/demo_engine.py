@@ -15,12 +15,14 @@ def is_demo_mode(api_key: str = None) -> bool:
         return False
     if os.getenv("DEMO_MODE", "").strip().lower() in ("1", "true", "yes"):
         return True
-    # 目前 Ollama provider 尚未實作（見 engines/providers/ollama_provider.py），
-    # 沒有 Anthropic 金鑰就沒有可用的模型，自動降級為 Demo。
+    # AI_PROVIDER=ollama 或有設 OLLAMA_BASE_URL 時用本機 Ollama，
+    # 不降級 Demo（連不上時由 provider 誠實回報）。
+    if os.getenv("AI_PROVIDER", "").lower() == "ollama" or os.getenv("OLLAMA_BASE_URL"):
+        return False
     return not os.getenv("ANTHROPIC_API_KEY")
 
 
-DEMO_NOTICE = "（Demo 模式：以下為預錄範例回覆，未連接真實模型。在頁面設定面板輸入你自己的 Anthropic API Key 後即切換為真實 AI。）"
+DEMO_NOTICE = "（Demo 模式：以下為預錄範例回覆，未連接真實模型。輸入你自己的 Anthropic API Key，或在本機以 AI_PROVIDER=ollama 連 Ollama 後即切換為真實 AI。）"
 
 _IMAGE_BLUEPRINT = """【主體藍圖】
 - 主體名稱：未來感黑色電動機車（範例）

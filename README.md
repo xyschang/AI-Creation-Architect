@@ -2,7 +2,8 @@
 
 把模糊想法整理成清楚需求、生成藍圖（Generation Blueprint）與完整提示詞的 AI 輔助系統。
 支援三種模式（需求澄清／AI 顧問／圖片提示詞）、Vision 圖片分析、風格資料庫、
-FLUX 圖片生成、n8n 流程匯出與專案儲存。
+ComfyUI 本機圖片生成、n8n 流程匯出與專案儲存。AI 對話可接本機 Ollama，
+或以 Anthropic API Key（BYOK）備援。
 
 > **無金鑰也能展示**：沒有設定任何 API 金鑰時，系統自動進入 Demo 模式
 > （預錄範例回覆＋範例藍圖，資料庫降級本地 SQLite），
@@ -37,6 +38,19 @@ FLUX 圖片生成、n8n 流程匯出與專案儲存。
 
 ![Project](docs/images/project-management.png)
 
+## 主要功能
+
+- **三種模式**：需求澄清／AI 顧問／圖片提示詞，另有自動判斷模式與一鍵範例
+- **生成藍圖**：主體／風格／場景藍圖＋固定規則，右側面板即時呈現
+- **完整提示詞**：英文正向提示詞＋Negative Prompt＋中文說明
+- **ComfyUI 本機生圖**：一鍵生成、4 張變體、提示詞優化迭代（預設連 `127.0.0.1:8188`，模型與參數可由環境變數設定）
+- **Ollama 本機對話**：`AI_PROVIDER=ollama` 時 AI 對話走本機 Ollama，連不上且有 Anthropic 金鑰時自動備援
+- **Vision 圖片分析**：上傳參考圖分析成藍圖、風格資料庫儲存與混合（需 Anthropic 金鑰）
+- **專案管理**：儲存／載入／刪除專案，聊天紀錄與藍圖一併保存
+- **n8n 匯出**：流程藍圖匯出 n8n workflow JSON
+- **真實連線狀態**：頁面狀態條實際探測 Ollama／ComfyUI 連線，連不上就顯示未連接，不顯示假狀態、不生成假圖片
+- **無金鑰 Demo**：未連接模型時明確標示預錄範例，不冒充真實 AI 輸出
+
 ## 功能特色
 
 - 三模式入口卡＋範例輸入一鍵帶入（需求澄清／AI 顧問／圖片提示詞），另有自動判斷模式
@@ -46,11 +60,11 @@ FLUX 圖片生成、n8n 流程匯出與專案儲存。
 - Vision AI 圖片分析，整理成藍圖
 - 風格資料庫：上傳圖片分析風格並儲存，可照風格生成、混合風格
 - 完整提示詞生成（英文正向＋Negative Prompt＋中文說明）
-- FLUX 一鍵生成圖片、4 張變體、提示詞優化迭代、主體＋背景合成
+- ComfyUI 一鍵生成圖片、4 張變體、提示詞優化迭代、主體＋背景合成（Replicate FLUX 為可選備援，`IMAGE_PROVIDER=replicate`）
 - 流程藍圖匯出 n8n workflow JSON
 - 專案儲存／載入／刪除（JSON 檔），聊天紀錄與藍圖一併保存
 - 無金鑰 Demo 降級模式；PostgreSQL 不可用時自動降級本地 SQLite 並誠實標示
-- 使用者自備金鑰（BYOK）設定面板：Anthropic／Replicate 金鑰只存瀏覽器 localStorage、header 當次使用，含測試連線與清除；未填 Replicate 金鑰時「圖片合成」按鈕旁標記「需自備 Replicate API Key」，不生成假圖片
+- 使用者自備金鑰（BYOK）設定面板：Anthropic／Replicate 金鑰只存瀏覽器 localStorage、header 當次使用，含測試連線與清除；生圖狀態由 `/api/status` 實際探測 ComfyUI 連線，連不上標記「生圖未連接」，不生成假圖片
 - 手機版抽屜 UI（側欄／藍圖面板滑入）
 
 ## 技術棧
@@ -170,10 +184,22 @@ gunicorn app:app
 
 ### 4. 確認模式
 
-開啟首頁：Demo 模式會顯示黃色橫幅標示未連接真實模型與資料庫後端；
-在設定面板儲存金鑰後橫幅改為綠色真實模式，「圖片合成」旁標記同步改為可用。
-也可呼叫 `GET /api/status` 查看 `demo_mode` 與 `db_backend`（只回布林，不回金鑰值），
-或 `POST /api/settings/verify`（帶金鑰 header）測試連線。
+開啟首頁：狀態條會實際探測 Ollama／ComfyUI 連線並誠實顯示已連接或未連接；
+未連接模型時明確標示 Demo 預錄範例。
+也可呼叫 `GET /api/status` 查看 `ai_provider`、`ollama.reachable`、`comfyui.reachable`
+（只回狀態，不回金鑰值），或 `POST /api/settings/verify`（帶金鑰 header）測試連線。
+
+本機 Ollama＋ComfyUI 啟動範例（Windows PowerShell）：
+
+```powershell
+$env:AI_PROVIDER="ollama"; $env:OLLAMA_MODEL="arei:0.1"
+.\.venv\Scripts\python.exe app.py
+```
+
+> 注意：部署在 Render 等雲端時，雲端主機連不到你家電腦的
+> `127.0.0.1:11434`（Ollama）與 `127.0.0.1:8188`（ComfyUI）。
+> 雲端要連本機服務，需把 `OLLAMA_BASE_URL`／`COMFYUI_BASE_URL`
+> 設成可達的通道位址（Tailscale／tunnel），否則頁面會誠實顯示未連接。
 
 ### Render 部署
 
@@ -189,9 +215,15 @@ gunicorn app:app
 | 名稱 | 必填 | 用途 |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | 否 | Claude 對話／Vision／風格分析；未設定且使用者未自備金鑰時自動 Demo |
-| `REPLICATE_API_TOKEN` | 否 | FLUX 圖片生成；未設定且使用者未自備 Token 時生圖回傳友善錯誤、不假造圖片 |
+| `REPLICATE_API_TOKEN` | 否 | 備援生圖（`IMAGE_PROVIDER=replicate` 時）；未設定時生圖回傳友善錯誤、不假造圖片 |
 | `DATABASE_URL` | 否 | PostgreSQL 連線字串；未設定或連不上時降級本地 SQLite |
-| `AI_PROVIDER` | 否 | AI provider 切換（`claude`／`ollama`，Ollama 目前未實作） |
+| `AI_PROVIDER` | 否 | AI provider 切換（`claude`／`ollama`）；`ollama` 時對話走本機 Ollama、Anthropic 金鑰備援 |
+| `OLLAMA_BASE_URL` | 否 | Ollama 位址（預設 `http://127.0.0.1:11434`） |
+| `OLLAMA_MODEL` | 否 | Ollama 模型（預設 `arei:0.1`，需先 `ollama pull`） |
+| `IMAGE_PROVIDER` | 否 | 生圖 provider（`comfy` 預設／`replicate` 備援） |
+| `COMFYUI_BASE_URL` | 否 | ComfyUI 位址（預設 `http://127.0.0.1:8188`） |
+| `COMFY_CHECKPOINT` | 否 | ComfyUI 底模檔名（預設 `WAI-Nsfw-Illustrious-17.safetensors`） |
+| `COMFY_WIDTH`／`COMFY_HEIGHT` | 否 | 生圖尺寸（預設 832x1216） |
 | `DEMO_MODE` | 否 | 設為 `1` 伺服器預設 Demo（使用者自備金鑰仍可切真實模式） |
 | `SQLITE_PATH` | 否 | 降級 SQLite 檔案路徑（預設 `local_data.db`） |
 | `PORT` | 否 | 伺服器埠號（預設 5000） |
