@@ -15,6 +15,9 @@ from engines.demo_engine import (
     demo_n8n_json, demo_vision_analysis, demo_style,
 )
 import os
+# 本機預設：Ollama 對話 + ComfyUI 生圖、埠5002（避開 char-gen 5000/clean 5001），不走 Demo 假模式
+os.environ.setdefault("AI_PROVIDER", "ollama")
+os.environ.setdefault("IMAGE_PROVIDER", "comfy")
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
