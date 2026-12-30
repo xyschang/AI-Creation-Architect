@@ -214,7 +214,7 @@ def chat_api():
             )
         except Exception as e:
             print(f"模型呼叫失敗：{_scrub(str(e))}")
-            reply = "模型目前未連線或呼叫失敗，請確認 Ollama 是否啟動、或設定面板的 Anthropic API Key 與網路後再試。你的輸入已保留，可直接重新送出。"
+            reply = f"模型呼叫失敗（真實原因）：{type(e).__name__}: {_scrub(str(e))}。你的輸入已保留，可直接重新送出。"
             updated_blueprint = current_blueprint
 
     if blueprint_type in ["image", "workflow", "startup"]:
@@ -285,9 +285,60 @@ def chat_stream_api():
 
         return Response(stream_with_context(demo_generate()), mimetype="text/event-stream")
 
-    import anthropic
     import json as json_mod
 
+    # Ollama 本機模式：串流接口也要走 Ollama，不能寫死 Anthropic
+    # （先前根因：狀態顯示 Ollama 已連接，但 /chat_stream 只呼叫 Claude，
+    #  無金鑰就回「模型未連線」假象）
+    if os.getenv("AI_PROVIDER", "").lower() == "ollama" or not _anthropic_key():
+        from engines.providers.ollama_provider import ollama_base_url, ollama_model
+        import urllib.request, urllib.error
+        base, model = ollama_base_url(), ollama_model()
+        def ollama_generate():
+            payload = json_mod.dumps({"model": model, "stream": True, "messages": [
+                {"role": "system", "content": "你是 AI Creation Architect。用繁體中文，語氣像助理，直接回答不要廢話。"},
+                {"role": "user", "content": f"歷史對話：{conversation_history}\n\n使用者最新訊息：{user_message}"}]}).encode()
+            req = urllib.request.Request(f"{base}/api/chat", data=payload,
+                headers={"Content-Type": "application/json"}, method="POST")
+            full = ""
+            try:
+                with urllib.request.urlopen(req, timeout=float(os.getenv("OLLAMA_TIMEOUT", "300"))) as resp:
+                    for line in resp:
+                        if not line.strip(): continue
+                        d = json_mod.loads(line.decode("utf-8", "ignore"))
+                        if d.get("error"):
+                            yield f"data: {json_mod.dumps({'error': 'Ollama 錯誤：' + str(d['error'])})}\n\n"; return
+                        t = (d.get("message") or {}).get("content", "")
+                        if t:
+                            full += t
+                            yield f"data: {json_mod.dumps({'text': t})}\n\n"
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "ignore")[:300]
+                msg = (f"Ollama 找不到模型「{model}」（HTTP 404）：{detail}。請執行 ollama pull {model}，或設 OLLAMA_MODEL。"
+                       if e.code == 404 else f"Ollama 回應錯誤 HTTP {e.code}：{detail}")
+                yield f"data: {json_mod.dumps({'error': msg})}\n\n"; return
+            except Exception as e:
+                yield f"data: {json_mod.dumps({'error': f'連不上 Ollama（{base}，模型 {model}）：{type(e).__name__}: {e}'})}\n\n"; return
+            if not full.strip():
+                yield f"data: {json_mod.dumps({'error': f'Ollama 模型「{model}」回傳空內容，請換模型再試。'})}\n\n"; return
+            from engines.ai_engine import extract_blueprint
+            nb = extract_blueprint(full)
+            ub = nb if nb else current_blueprint
+            if blueprint_type in ["image", "workflow", "startup"]:
+                update_blueprint(blueprint_type, ub)
+            yield f"data: {json_mod.dumps({'done': True, 'blueprint': ub, 'blueprint_type': blueprint_type, 'full_reply': full})}\n\n"
+        def _run_ollama():
+            global conversation_history
+            full = ""
+            for chunk in ollama_generate():
+                if "full_reply" in chunk:
+                    try: full = json_mod.loads(chunk.replace("data: ", "").strip()).get("full_reply", "")
+                    except Exception: pass
+                yield chunk
+            if full: conversation_history += f"\nAI顧問：{full}"
+        return Response(stream_with_context(_run_ollama()), mimetype="text/event-stream")
+
+    import anthropic
     anthropic_key = _anthropic_key()
     try:
         client = anthropic.Anthropic(api_key=anthropic_key)
